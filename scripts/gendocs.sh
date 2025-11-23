@@ -1,150 +1,148 @@
-#!/bin/bash
-
+#!/usr/bin/env bash
 set -Eeuo pipefail
 shopt -s inherit_errexit
 
-declare -g self prog basedir reporoot
-self="$(readlink -e "${BASH_SOURCE[0]}")"
-prog="$(basename "$self")"
-basedir="$(realpath -m "$self/..")"
-reporoot="$(realpath -m "$basedir/..")"
+declare -g script_path script_name script_dir repo_root
+script_path="$(readlink -e "${BASH_SOURCE[0]}")"
+script_name="$(basename "$script_path")"
+script_dir="$(realpath -m "$script_path/..")"
+repo_root="$(realpath -m "$script_dir/..")"
 
-# gendocs configuration {{{
-
-declare -g script="${reporoot}/sway-scratch"
-
+declare -g source_script="${repo_root}/sway-scratch"
 declare -gA targets=(
-  [readme]="$reporoot/README.md"
+    [readme]="$repo_root/README.md"
 )
-
 declare -gi copyright_start=2019
+declare -gA sections
 
-function target_readme() {
-  section -s USAGE -c <<<"$("$script" -h 2>&1)"
-  section -s LICENSE <<EOF
-&copy; ${copyright_start}$( (($(date +%Y) == copyright_start)) || date +-%Y) Maddison Hellstrom
+get_copyright_year() {
+    local current_year
+    current_year="$(date +%Y)"
+    if [[ $current_year -eq $copyright_start ]]; then
+        echo ""
+    else
+        echo "-$current_year"
+    fi
+}
 
+add_section() {
+    local section=""
+    local -i is_code=0
+    local lang=""
+    
+    local opt OPTARG
+    local -i OPTIND
+    while getopts "s:cC:" opt "$@"; do
+        case "$opt" in
+            s) section="$OPTARG" ;;
+            c) is_code=1 ;;
+            C) is_code=1; lang="$OPTARG" ;;
+            \?) return 1 ;;
+        esac
+    done
+    shift $((OPTIND - 1))
+    
+    local -a lines=('')
+    [[ $is_code -eq 1 ]] && lines+=('```'"${lang:-}" '')
+    
+    mapfile -tO ${#lines[@]} lines
+    
+    [[ $is_code -eq 1 ]] && lines+=('' '```')
+    
+    sections["$section"]="$(printf '%s\n' "${lines[@]}")"$'\n'
+}
+
+update_section() {
+    local section="$1"
+    local content="${sections[$section]}"
+    local target="$2"
+    
+    awk <"$target" -v "section=$section" -v "content=$content" '
+        BEGIN { in_section = 0 }
+        {
+            if (match($0, "^<!-- " section " -->$")) {
+                in_section = 1
+                print $0
+                print content
+                next
+            }
+            if (match($0, "^<!-- /" section " -->$")) {
+                in_section = 0
+                print $0
+                next
+            }
+        }
+        in_section == 0 { print $0 }
+    '
+}
+
+generate_readme() {
+    add_section -s USAGE -c <<< "$("$source_script" -h 2>&1)"
+    add_section -s LICENSE << EOF
+&copy; ${copyright_start}$(get_copyright_year) Maddison Hellstrom
 Released under the MIT License.
 EOF
 }
 
-# }}}
-
-declare -gA sections
-
-function section() {
-  local section
-  local -i code=0
-  local lang
-
-  local opt OPTARG
-  local -i OPTIND
-  while getopts "s:cC:" opt "$@"; do
-    case "$opt" in
-    s)
-      section="$OPTARG"
-      ;;
-    c)
-      code=1
-      ;;
-    C)
-      code=1
-      lang="$OPTARG"
-      ;;
-    \?)
-      return 1
-      ;;
-    esac
-  done
-  shift $((OPTIND - 1))
-
-  local -a lines=('')
-
-  if [[ $code -eq 1 ]]; then
-    lines+=('```'"${lang:-}" '')
-  fi
-
-  mapfile -tO ${#lines[@]} lines
-
-  if [[ $code -eq 1 ]]; then
-    lines+=('' '```')
-  fi
-
-  sections["$section"]="$(printf '%s\n' "${lines[@]}")\n"
-}
-
-function regen_section() {
-  local section="$1"
-  local content="${sections[$section]}"
-  awk <"$target" -v "section=$section" -v "content=$content" '
-    BEGIN {
-      d = 0
+process_target() {
+    local target_name="$1"
+    local target_file="${targets[$target_name]}"
+    
+    [[ -e "$target_file" ]] || {
+        echo "error: target file not found: $target_file" >&2
+        return 1
     }
-
-    {
-      if (match($0, "^<!-- " section " -->$")) {
-        d = 1
-        print $0
-        print content
-        next
-      }
-      if (match($0, "^<!-- /" section " -->$")) {
-        d = 0
-        print $0
-        next
-      }
-    }
-
-    d == 0 {
-      print $0
-    }
-  '
-}
-
-function main() {
-  local opt OPTARG
-  local -i OPTIND
-  while getopts "h" opt "$@"; do
-    case "$opt" in
-    h)
-      echo "usage: $prog [opt].. [target].." >&2
-      return 0
-      ;;
-    \?)
-      return 1
-      ;;
-    esac
-  done
-  shift $((OPTIND - 1))
-
-  local -a targets_selected=("${!targets[@]}")
-
-  if [[ $# -gt 0 ]]; then
-    targets_selected=("$@")
-  fi
-
-  local t target
-  for t in "${targets_selected[@]}"; do
-    [[ -v "targets[$t]" ]] || {
-      echo "unknown target: $t" >&2
-      return 1
-    }
-    target="${targets["$t"]}"
-    [[ -e "$target" ]] || {
-      echo "target file not found: $target" >&2
-      return 1
-    }
+    
     sections=()
-    "target_${t}" || {
-      echo "unknown target: $t"
-      return 1
+    "generate_${target_name}" || {
+        echo "error: failed to generate target: $target_name" >&2
+        return 1
     }
-    local s
-    for s in "${!sections[@]}"; do
-      regen_section "$s" >"${target}_"
-      mv "${target}_" "$target"
+    
+    local section
+    for section in "${!sections[@]}"; do
+        update_section "$section" "$target_file" > "${target_file}.tmp"
+        mv "${target_file}.tmp" "$target_file"
     done
-  done
+}
+
+show_usage() {
+    cat << EOF
+usage: $script_name [options] [targets...]
+
+options:
+  -h    show this help message
+
+targets:
+  $(printf '%s\n  ' "${!targets[@]}")
+
+if no targets specified, all targets will be processed
+EOF
+}
+
+main() {
+    local opt OPTARG
+    local -i OPTIND
+    
+    while getopts "h" opt "$@"; do
+        case "$opt" in
+            h) show_usage; return 0 ;;
+            \?) return 1 ;;
+        esac
+    done
+    shift $((OPTIND - 1))
+    
+    local -a selected_targets=("${!targets[@]}")
+    [[ $# -gt 0 ]] && selected_targets=("$@")
+    
+    local target_name
+    for target_name in "${selected_targets[@]}"; do
+        [[ -v "targets[$target_name]" ]] || {
+            echo "error: unknown target: $target_name" >&2
+            return 1
+        }
+        process_target "$target_name"
+    done
 }
 
 main "$@"
